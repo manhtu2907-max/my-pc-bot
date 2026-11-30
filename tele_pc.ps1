@@ -309,16 +309,16 @@ while ($true) {
                         Send-Tele $chatId "Laptop dang bat!"
                     }
                     "/tatnguon" {
-                        Send-Tele $chatId "Dang tat nguon sau 5 giay..."
-                        Start-Process "shutdown.exe" -ArgumentList "/s /t 5" -NoNewWindow
+                        Send-Tele $chatId "Dang tat nguon sau 7 giay..."
+                        Start-Process "shutdown.exe" -ArgumentList "/s /t 7" -NoNewWindow
                     }
                     "/khoamay" {
                         Send-Tele $chatId "Da khoa man hinh."
                         Start-Process "rundll32.exe" -ArgumentList "user32.dll,LockWorkStation" -NoNewWindow
                     }
                     "/restart" {
-                        Send-Tele $chatId "Dang khoi dong lai sau 5 giay..."
-                        Start-Process "shutdown.exe" -ArgumentList "/r /t 5" -NoNewWindow
+                        Send-Tele $chatId "Dang khoi dong lai sau 7 giay..."
+                        Start-Process "shutdown.exe" -ArgumentList "/r /t 7" -NoNewWindow
                     }
                     "/huy" {
                         Start-Process "shutdown.exe" -ArgumentList "/a" -NoNewWindow
@@ -357,8 +357,8 @@ while ($true) {
                             "Danh sach lenh dieu khien Laptop:"
                             "/ping - Kiem tra may dang bat"
                             "/khoamay - Khoa man hinh"
-                            "/tatnguon - Tat may sau 5s"
-                            "/restart - Khoi dong lai sau 5s"
+                            "/tatnguon - Tat may sau 7s"
+                            "/restart - Khoi dong lai sau 7s"
                             "/huy - Huy tat/restart"
                             "/bt [bat|tat|tt] - Bat/tat Bluetooth (/batbt, /tatbt)"
                             "/phatsong [bat|tat|tt] - Bat/tat Diem phat song (/bathotspot, /tathotspot)"
