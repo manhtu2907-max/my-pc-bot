@@ -102,18 +102,36 @@ function Resolve-ToggleAction($arg) {
     }
 }
 
-function Handle-Bluetooth($chatId, $action) {
+function Get-RadioState($kind) {
+    if (-not (Init-WinRT)) { return "Khong ro" }
+    try {
+        $null = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]
+        $null = [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime]
+        $access = Await-WinRT ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
+        if ("$access" -ne "Allowed") { return "Khong co quyen ($access)" }
+        $radios = Await-WinRT ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+        $matched = @($radios | Where-Object { "$($_.Kind)" -eq $kind })
+        if ($matched.Count -eq 0) { return "Khong co" }
+        return "$($matched[0].State)"
+    } catch {
+        return "Loi"
+    }
+}
+
+function Handle-Radio($chatId, $kind, $displayName, $action) {
     if (-not (Init-WinRT)) {
         Send-Tele $chatId "Loi: May khong ho tro WinRT trong PowerShell."
         return
     }
     try {
-        try {
-            $svc = Get-Service bthserv -ErrorAction SilentlyContinue
-            if ($svc -and $svc.Status -eq 'Stopped') {
-                Start-Service bthserv -ErrorAction SilentlyContinue
-            }
-        } catch {}
+        if ($kind -eq "Bluetooth") {
+            try {
+                $svc = Get-Service bthserv -ErrorAction SilentlyContinue
+                if ($svc -and $svc.Status -eq 'Stopped') {
+                    Start-Service bthserv -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
 
         $null = [Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime]
         $null = [Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime]
@@ -121,32 +139,32 @@ function Handle-Bluetooth($chatId, $action) {
 
         $access = Await-WinRT ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus])
         if ("$access" -ne "Allowed") {
-            Send-Tele $chatId "Khong co quyen dieu khien Bluetooth ($access)."
+            Send-Tele $chatId "Khong co quyen dieu khien $displayName ($access)."
             return
         }
 
         $radios = Await-WinRT ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
-        $btRadios = @($radios | Where-Object { "$($_.Kind)" -eq "Bluetooth" })
-        if ($btRadios.Count -eq 0) {
-            Send-Tele $chatId "Khong tim thay thiet bi Bluetooth tren may."
+        $matched = @($radios | Where-Object { "$($_.Kind)" -eq $kind })
+        if ($matched.Count -eq 0) {
+            Send-Tele $chatId "Khong tim thay thiet bi $displayName tren may."
             return
         }
 
-        $bt = $btRadios[0]
-        $currentState = "$($bt.State)"
+        $first = $matched[0]
+        $currentState = "$($first.State)"
 
         if ($action -eq "status") {
             $stText = if ($currentState -eq "On") { "DANG BAT" } else { "DANG TAT ($currentState)" }
-            Send-Tele $chatId "Bluetooth: $stText ($($bt.Name))"
+            Send-Tele $chatId "${displayName}: $stText ($($first.Name))"
             return
         }
 
         if ($action -eq "on" -and $currentState -eq "On") {
-            Send-Tele $chatId "Bluetooth dang bat san roi!"
+            Send-Tele $chatId "$displayName dang bat san roi!"
             return
         }
         if ($action -eq "off" -and $currentState -eq "Off") {
-            Send-Tele $chatId "Bluetooth dang tat san roi!"
+            Send-Tele $chatId "$displayName dang tat san roi!"
             return
         }
 
@@ -158,25 +176,36 @@ function Handle-Bluetooth($chatId, $action) {
             if ($currentState -eq "On") { [Windows.Devices.Radios.RadioState]::Off } else { [Windows.Devices.Radios.RadioState]::On }
         }
 
+        $isTurningOffWifi = ($kind -eq "WiFi" -and "$targetState" -eq "Off")
+        if ($isTurningOffWifi) {
+            Send-Tele $chatId "Dang TAT Wi-Fi! (Bot se mat ket noi neu may khong cam day mang LAN)"
+            Start-Sleep -Milliseconds 200
+        }
+
         $allOk = $true
         $lastRes = ""
-        foreach ($r in $btRadios) {
+        foreach ($r in $matched) {
             $res = Await-WinRT ($r.SetStateAsync($targetState)) ([Windows.Devices.Radios.RadioAccessStatus])
             $lastRes = "$res"
             if ("$res" -ne "Allowed") { $allOk = $false }
         }
 
         if ($allOk) {
-            if ("$targetState" -eq "On") {
-                Send-Tele $chatId "Da BAT Bluetooth!"
+            if (-not $isTurningOffWifi) {
+                if ("$targetState" -eq "On") {
+                    Send-Tele $chatId "Da BAT $displayName!"
+                } else {
+                    Send-Tele $chatId "Da TAT $displayName!"
+                }
             } else {
-                Send-Tele $chatId "Da TAT Bluetooth!"
+                # Neu may van con mang LAN thi gui them xac nhan
+                Send-Tele $chatId "Da TAT Wi-Fi thanh cong."
             }
         } else {
-            Send-Tele $chatId "Khong the doi trang thai Bluetooth ($lastRes)."
+            Send-Tele $chatId "Khong the doi trang thai $displayName ($lastRes)."
         }
     } catch {
-        Send-Tele $chatId "Loi Bluetooth: $($_.Exception.Message)"
+        Send-Tele $chatId "Loi ${displayName}: $($_.Exception.Message)"
     }
 }
 
@@ -266,6 +295,162 @@ function Handle-Hotspot($chatId, $action) {
     }
 }
 
+function Init-WinScreen {
+    if ('WinScreen' -as [type]) { return $true }
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinScreen {
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern void mouse_event(int dwFlags, int dx, int dy, int dwData, IntPtr dwExtraInfo);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+}
+"@ | Out-Null
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Handle-Monitor($chatId, $action) {
+    if (-not (Init-WinScreen)) {
+        Send-Tele $chatId "Loi: Khong khoi tao duoc Win32 API man hinh."
+        return
+    }
+    try {
+        $WM_SYSCOMMAND = 0x0112
+        $SC_MONITORPOWER = 0xF170
+        $SMTO_ABORTIFHUNG = 0x0002
+        [IntPtr]$res = [IntPtr]::Zero
+
+        if ($action -eq "off") {
+            Send-Tele $chatId "Da tat man hinh. (May van chay, khong phai Sleep)"
+            Start-Sleep -Milliseconds 300
+            try {
+                Add-Type -AssemblyName System.Windows.Forms
+                $f = New-Object System.Windows.Forms.Form
+                [void][WinScreen]::SendMessageTimeout($f.Handle, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]2, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
+                $f.Dispose()
+            } catch {
+                [void][WinScreen]::SendMessageTimeout([IntPtr]0xffff, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]2, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
+            }
+        } elseif ($action -eq "on") {
+            [WinScreen]::mouse_event(0x0001, 1, 0, 0, [IntPtr]::Zero)
+            Start-Sleep -Milliseconds 50
+            [WinScreen]::mouse_event(0x0001, -1, 0, 0, [IntPtr]::Zero)
+            [void][WinScreen]::SendMessageTimeout([IntPtr]0xffff, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]-1, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
+            Send-Tele $chatId "Da danh thuc man hinh!"
+        }
+    } catch {
+        Send-Tele $chatId "Loi man hinh: $($_.Exception.Message)"
+    }
+}
+
+function Get-LockStatusText {
+    if (-not (Init-WinScreen)) {
+        $logonUi = Get-Process -Name "logonui" -ErrorAction SilentlyContinue
+        if ($logonUi) { return "DANG KHOA" }
+        return "DANG MO"
+    }
+    try {
+        $hwnd = [WinScreen]::GetForegroundWindow()
+        if ($hwnd -eq [IntPtr]::Zero) {
+            return "DANG KHOA (man hinh nhap mat khau/PIN)"
+        }
+        [uint32]$procId = 0
+        [void][WinScreen]::GetWindowThreadProcessId($hwnd, [ref]$procId)
+        $proc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($proc -and $proc.ProcessName -eq "LockApp") {
+            return "DANG KHOA (man hinh cho LockScreen)"
+        }
+        $logonUi = Get-Process -Name "logonui" -ErrorAction SilentlyContinue
+        if ($logonUi) {
+            return "DANG KHOA"
+        }
+        return "DANG MO (dang hoat dong)"
+    } catch {
+        return "Khong xac dinh"
+    }
+}
+
+function Get-BatterySaverThreshold {
+    try {
+        $qOut = (& powercfg /q SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD 2>$null) -join "`n"
+        $hexMatches = [regex]::Matches($qOut, "0x([0-9a-fA-F]+)")
+        if ($hexMatches.Count -ge 1) {
+            return [Convert]::ToInt32($hexMatches[$hexMatches.Count - 1].Groups[1].Value, 16)
+        }
+    } catch {}
+    return -1
+}
+
+function Handle-BatterySaver($chatId, $action) {
+    $threshold = Get-BatterySaverThreshold
+    if ($action -eq "status") {
+        if ($threshold -lt 0) {
+            Send-Tele $chatId "Khong doc duoc trang thai tiet kiem pin."
+        } elseif ($threshold -ge 100) {
+            Send-Tele $chatId "Tiet kiem pin: DANG BAT (nguong $threshold%)."
+        } else {
+            Send-Tele $chatId "Tiet kiem pin: DANG TAT (tu bat khi <= $threshold%)."
+        }
+        return
+    }
+
+    $turnOn = if ($action -eq "on") { $true } elseif ($action -eq "off") { $false } else { $threshold -lt 100 }
+    $val = if ($turnOn) { 100 } else { 0 }
+
+    & powercfg /setdcvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD $val 2>$null | Out-Null
+    $dcExit = $LASTEXITCODE
+    & powercfg /setacvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD $val 2>$null | Out-Null
+    & powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
+    $actExit = $LASTEXITCODE
+
+    if ($dcExit -eq 0 -and $actExit -eq 0) {
+        if ($turnOn) {
+            Send-Tele $chatId "Da BAT che do tiet kiem pin! (Nguong: 100%)"
+        } else {
+            Send-Tele $chatId "Da TAT che do tiet kiem pin! (Nguong: 0%)"
+        }
+    } else {
+        Send-Tele $chatId "Khong doi duoc tiet kiem pin (co the can quyen Admin hoac may khong ho tro)."
+    }
+}
+
+function Handle-Status($chatId) {
+    $lockText = Get-LockStatusText
+    $btState = Get-RadioState "Bluetooth"
+    $wifiState = Get-RadioState "WiFi"
+
+    $batText = "Khong co pin"
+    try {
+        $bat = Get-WmiObject -Class Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($bat) {
+            $chargeState = if ($bat.BatteryStatus -eq 2) { "Dang sac" } else { "Dung pin" }
+            $batText = "$($bat.EstimatedChargeRemaining)% ($chargeState)"
+        }
+    } catch {}
+
+    $saverThresh = Get-BatterySaverThreshold
+    $saverText = if ($saverThresh -lt 0) { "Khong ro" } elseif ($saverThresh -ge 100) { "DANG BAT" } else { "DANG TAT ($saverThresh%)" }
+
+    $msgOut = @(
+        "Trang thai Laptop:"
+        "- Man hinh: $lockText"
+        "- Pin: $batText"
+        "- Tiet kiem pin: $saverText"
+        "- Wi-Fi: $wifiState"
+        "- Bluetooth: $btState"
+    ) -join "`n"
+    Send-Tele $chatId $msgOut
+}
+
 if ($NotifyChatId) {
     Start-Sleep -Seconds 1
 } else {
@@ -324,19 +509,64 @@ while ($true) {
                         Start-Process "shutdown.exe" -ArgumentList "/a" -NoNewWindow
                         Send-Tele $chatId "Da huy lenh tat/khoi dong lai."
                     }
+                    { $_ -in @("/trangthai", "/tt", "/status") } {
+                        Handle-Status $chatId
+                    }
+                    "/tatmanhinh" {
+                        Handle-Monitor $chatId "off"
+                    }
+                    "/batmanhinh" {
+                        Handle-Monitor $chatId "on"
+                    }
+                    "/manhinh" {
+                        $action = Resolve-ToggleAction $arg
+                        if ($action -in @("on", "off")) {
+                            Handle-Monitor $chatId $action
+                        } else {
+                            Send-Tele $chatId "Cu phap: /manhinh bat | /manhinh tat (hoac /batmanhinh, /tatmanhinh)"
+                        }
+                    }
+                    { $_ -in @("/tietkiempin", "/tkp", "/batterysaver") } {
+                        $action = Resolve-ToggleAction $arg
+                        if ($action -eq "invalid") {
+                            Send-Tele $chatId "Cu phap: /tietkiempin [bat|tat|tt] (bo trong de dao trang thai)"
+                        } else {
+                            Handle-BatterySaver $chatId $action
+                        }
+                    }
+                    "/battietkiempin" {
+                        Handle-BatterySaver $chatId "on"
+                    }
+                    "/tattietkiempin" {
+                        Handle-BatterySaver $chatId "off"
+                    }
                     { $_ -in @("/bt", "/bluetooth") } {
                         $action = Resolve-ToggleAction $arg
                         if ($action -eq "invalid") {
                             Send-Tele $chatId "Cu phap: /bt [bat|tat|tt] (bo trong de dao trang thai)"
                         } else {
-                            Handle-Bluetooth $chatId $action
+                            Handle-Radio $chatId "Bluetooth" "Bluetooth" $action
                         }
                     }
                     { $_ -in @("/batbt", "/batbluetooth") } {
-                        Handle-Bluetooth $chatId "on"
+                        Handle-Radio $chatId "Bluetooth" "Bluetooth" "on"
                     }
                     { $_ -in @("/tatbt", "/tatbluetooth") } {
-                        Handle-Bluetooth $chatId "off"
+                        Handle-Radio $chatId "Bluetooth" "Bluetooth" "off"
+                    }
+                    "/wifi" {
+                        $action = Resolve-ToggleAction $arg
+                        if ($action -eq "invalid") {
+                            Send-Tele $chatId "Cu phap: /wifi [bat|tat|tt] (bo trong de dao trang thai)"
+                        } else {
+                            Handle-Radio $chatId "WiFi" "Wi-Fi" $action
+                        }
+                    }
+                    "/batwifi" {
+                        Handle-Radio $chatId "WiFi" "Wi-Fi" "on"
+                    }
+                    "/tatwifi" {
+                        Handle-Radio $chatId "WiFi" "Wi-Fi" "off"
                     }
                     { $_ -in @("/hotspot", "/phatsong", "/phatwifi", "/hs") } {
                         $action = Resolve-ToggleAction $arg
@@ -356,12 +586,17 @@ while ($true) {
                         $helpMsg = @(
                             "Danh sach lenh dieu khien Laptop:"
                             "/ping - Kiem tra may dang bat"
+                            "/trangthai - Xem may dang khoa/mo, pin, mang..."
                             "/khoamay - Khoa man hinh"
+                            "/tatmanhinh - Tat man hinh (may van chay)"
+                            "/batmanhinh - Danh thuc man hinh"
                             "/tatnguon - Tat may sau 7s"
                             "/restart - Khoi dong lai sau 7s"
                             "/huy - Huy tat/restart"
                             "/bt [bat|tat|tt] - Bat/tat Bluetooth (/batbt, /tatbt)"
+                            "/wifi [bat|tat|tt] - Bat/tat Wi-Fi (/tatwifi)"
                             "/phatsong [bat|tat|tt] - Bat/tat Diem phat song (/bathotspot, /tathotspot)"
+                            "/tietkiempin [bat|tat|tt] - Bat/tat Tiet kiem pin"
                             "/capnhat - Cap nhat bot tu GitHub"
                         ) -join "`n"
                         Send-Tele $chatId $helpMsg
