@@ -594,7 +594,7 @@ while ($true) {
                     }
                     "/tatnguon" {
                         Send-Tele $chatId "Dang tat nguon sau 7 giay..."
-                        Start-Process "shutdown.exe" -ArgumentList "/s /t 7" -NoNewWindow
+                        Start-Process "shutdown.exe" -ArgumentList "/s /f /t 7" -NoNewWindow
                     }
                     "/khoamay" {
                         Send-Tele $chatId "Da khoa man hinh."
@@ -602,7 +602,7 @@ while ($true) {
                     }
                     "/restart" {
                         Send-Tele $chatId "Dang khoi dong lai sau 7 giay..."
-                        Start-Process "shutdown.exe" -ArgumentList "/r /t 7" -NoNewWindow
+                        Start-Process "shutdown.exe" -ArgumentList "/r /f /t 7" -NoNewWindow
                     }
                     "/huy" {
                         Start-Process "shutdown.exe" -ArgumentList "/a" -NoNewWindow
