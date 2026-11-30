@@ -318,34 +318,112 @@ public static class WinScreen {
     }
 }
 
-function Handle-Monitor($chatId, $action) {
-    if (-not (Init-WinScreen)) {
-        Send-Tele $chatId "Loi: Khong khoi tao duoc Win32 API man hinh."
-        return
-    }
-    try {
-        $WM_SYSCOMMAND = 0x0112
-        $SC_MONITORPOWER = 0xF170
-        $SMTO_ABORTIFHUNG = 0x0002
-        [IntPtr]$res = [IntPtr]::Zero
+$script:SavedBrightness = -1
+$script:ScreenBlackoutProc = $null
 
-        if ($action -eq "off") {
-            Send-Tele $chatId "Da tat man hinh. (May van chay, khong phai Sleep)"
-            Start-Sleep -Milliseconds 300
-            try {
-                Add-Type -AssemblyName System.Windows.Forms
-                $f = New-Object System.Windows.Forms.Form
-                [void][WinScreen]::SendMessageTimeout($f.Handle, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]2, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
-                $f.Dispose()
-            } catch {
-                [void][WinScreen]::SendMessageTimeout([IntPtr]0xffff, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]2, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
+function Get-ScreenBrightness {
+    try {
+        $b = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1
+        if ($b) { return [int]$b.CurrentBrightness }
+    } catch {
+        try {
+            $b = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1
+            if ($b) { return [int]$b.CurrentBrightness }
+        } catch {}
+    }
+    return -1
+}
+
+function Set-ScreenBrightness([int]$level) {
+    $level = [Math]::Max(0, [Math]::Min(100, $level))
+    try {
+        $m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1
+        if ($m) {
+            Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{ Brightness = $level; Timeout = 0 } -ErrorAction Stop | Out-Null
+            return $true
+        }
+    } catch {
+        try {
+            $m = Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1
+            if ($m) {
+                $m.WmiSetBrightness(0, $level) | Out-Null
+                return $true
             }
+        } catch {}
+    }
+    return $false
+}
+
+function Handle-Monitor($chatId, $action) {
+    try {
+        if ($action -eq "off") {
+            if ($script:ScreenBlackoutProc -and -not $script:ScreenBlackoutProc.HasExited) {
+                Send-Tele $chatId "Man hinh dang tat roi! (Nhan /batmanhinh de mo lai)"
+                return
+            }
+
+            $cur = Get-ScreenBrightness
+            if ($cur -gt 0) { $script:SavedBrightness = $cur }
+            $restoreVal = if ($script:SavedBrightness -gt 0) { $script:SavedBrightness } else { 70 }
+            $dimOk = Set-ScreenBrightness 0
+
+            $childScript = @"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class KeepAlive { [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags); }'
+[void][KeepAlive]::SetThreadExecutionState([uint32]2147483651)
+`$f = New-Object System.Windows.Forms.Form
+`$f.FormBorderStyle = 'None'
+`$f.StartPosition = 'Manual'
+`$f.Bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+`$f.BackColor = [System.Drawing.Color]::Black
+`$f.TopMost = `$true
+`$f.ShowInTaskbar = `$false
+`$f.KeyPreview = `$true
+`$f.Add_Shown({ `$f.Activate() })
+`$f.Add_KeyDown({ if (`$_.KeyCode -eq 'Escape') { `$f.Close() } })
+`$f.Add_DoubleClick({ `$f.Close() })
+`$f.Add_FormClosed({ [System.Windows.Forms.Cursor]::Show() })
+[System.Windows.Forms.Cursor]::Hide()
+[System.Windows.Forms.Application]::Run(`$f)
+try {
+    `$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1
+    if (`$m) { Invoke-CimMethod -InputObject `$m -MethodName WmiSetBrightness -Arguments @{ Brightness = $restoreVal; Timeout = 0 } | Out-Null }
+} catch {}
+"@
+            $bytes = [System.Text.Encoding]::Unicode.GetBytes($childScript)
+            $b64 = [Convert]::ToBase64String($bytes)
+            $script:ScreenBlackoutProc = Start-Process "powershell.exe" -ArgumentList "-STA -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $b64" -WindowStyle Hidden -PassThru
+
+            $extra = if ($dimOk) { " (do sang 0%)" } else { "" }
+            Send-Tele $chatId "Da tat toi man hinh$extra! Bot van online binh thuong. Nhan /batmanhinh de mo lai (hoac bam Esc tren may)."
         } elseif ($action -eq "on") {
-            [WinScreen]::mouse_event(0x0001, 1, 0, 0, [IntPtr]::Zero)
-            Start-Sleep -Milliseconds 50
-            [WinScreen]::mouse_event(0x0001, -1, 0, 0, [IntPtr]::Zero)
-            [void][WinScreen]::SendMessageTimeout([IntPtr]0xffff, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]-1, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
-            Send-Tele $chatId "Da danh thuc man hinh!"
+            if ($script:ScreenBlackoutProc) {
+                if (-not $script:ScreenBlackoutProc.HasExited) {
+                    Stop-Process -Id $script:ScreenBlackoutProc.Id -Force -ErrorAction SilentlyContinue
+                }
+                $script:ScreenBlackoutProc = $null
+            }
+
+            if ($script:SavedBrightness -gt 0) {
+                Set-ScreenBrightness $script:SavedBrightness | Out-Null
+                $script:SavedBrightness = -1
+            } else {
+                $cur = Get-ScreenBrightness
+                if ($cur -eq 0) { Set-ScreenBrightness 70 | Out-Null }
+            }
+
+            if (Init-WinScreen) {
+                $WM_SYSCOMMAND = 0x0112
+                $SC_MONITORPOWER = 0xF170
+                $SMTO_ABORTIFHUNG = 0x0002
+                [IntPtr]$res = [IntPtr]::Zero
+                [WinScreen]::mouse_event(0x0001, 1, 0, 0, [IntPtr]::Zero)
+                Start-Sleep -Milliseconds 50
+                [WinScreen]::mouse_event(0x0001, -1, 0, 0, [IntPtr]::Zero)
+                [void][WinScreen]::SendMessageTimeout([IntPtr]0xffff, $WM_SYSCOMMAND, [IntPtr]$SC_MONITORPOWER, [IntPtr]-1, $SMTO_ABORTIFHUNG, 2000, [ref]$res)
+            }
+            Send-Tele $chatId "Da bat sang man hinh!"
         }
     } catch {
         Send-Tele $chatId "Loi man hinh: $($_.Exception.Message)"
