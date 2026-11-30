@@ -1,3 +1,7 @@
+param(
+    [string]$NotifyChatId = ""
+)
+
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $ScriptPath = "C:\tele_pc.ps1"
@@ -48,8 +52,12 @@ function Update-FromGitHub($notifyChatId) {
         Copy-Item $ScriptPath "$ScriptPath.bak" -Force -ErrorAction SilentlyContinue
         [System.IO.File]::WriteAllText($ScriptPath, $newCode, [System.Text.UTF8Encoding]::new($false))
 
-        if ($notifyChatId) { Send-Tele $notifyChatId "Da tai ban moi tu GitHub! Dang khoi dong lai bot..." }
-        Start-Process "powershell.exe" -ArgumentList "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`"" -WindowStyle Hidden
+        $psArgs = "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`""
+        if ($notifyChatId) {
+            Send-Tele $notifyChatId "Da tai ban moi tu GitHub! Dang khoi dong lai bot..."
+            $psArgs += " -NotifyChatId `"$notifyChatId`""
+        }
+        Start-Process "powershell.exe" -ArgumentList $psArgs -WindowStyle Hidden
         return $true
     } catch {
         if ($notifyChatId) { Send-Tele $notifyChatId "Cap nhat that bai (kiem tra mang/ten repo)." }
@@ -258,9 +266,13 @@ function Handle-Hotspot($chatId, $action) {
     }
 }
 
-# Tu kiem tra cap nhat 1 lan khi moi bat may (neu co ban moi thi tu nap lai)
-Start-Sleep -Seconds 6
-if (Update-FromGitHub $null) { exit }
+if ($NotifyChatId) {
+    Start-Sleep -Seconds 1
+} else {
+    # Tu kiem tra cap nhat 1 lan khi moi bat may (neu co ban moi thi tu nap lai)
+    Start-Sleep -Seconds 6
+    if (Update-FromGitHub $null) { exit }
+}
 
 # Bo qua tin nhan cu truoc luc bat may
 try {
@@ -269,6 +281,10 @@ try {
         $Offset = $init.result[-1].update_id + 1
     }
 } catch {}
+
+if ($NotifyChatId) {
+    Send-Tele $NotifyChatId "Bot da cap nhat va khoi dong lai xong! San sang nhan lenh."
+}
 
 while ($true) {
     try {
