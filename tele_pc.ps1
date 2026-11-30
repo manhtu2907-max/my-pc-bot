@@ -529,6 +529,27 @@ function Handle-Status($chatId) {
     Send-Tele $chatId $msgOut
 }
 
+function Handle-Sleep($chatId) {
+    try {
+        if ($script:ScreenBlackoutProc) {
+            if (-not $script:ScreenBlackoutProc.HasExited) {
+                Stop-Process -Id $script:ScreenBlackoutProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            $script:ScreenBlackoutProc = $null
+        }
+        if ($script:SavedBrightness -gt 0) {
+            Set-ScreenBrightness $script:SavedBrightness | Out-Null
+            $script:SavedBrightness = -1
+        }
+        Send-Tele $chatId "Dang dua laptop vao che do nghi (Sleep)... (Bot va mang se tam dung cho den khi ban mo lai may)"
+        Start-Sleep -Seconds 1
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.Application]::SetSuspendState([System.Windows.Forms.PowerState]::Suspend, $false, $false)
+    } catch {
+        Send-Tele $chatId "Loi che do nghi: $($_.Exception.Message)"
+    }
+}
+
 if ($NotifyChatId) {
     Start-Sleep -Seconds 1
 } else {
@@ -586,6 +607,9 @@ while ($true) {
                     "/huy" {
                         Start-Process "shutdown.exe" -ArgumentList "/a" -NoNewWindow
                         Send-Tele $chatId "Da huy lenh tat/khoi dong lai."
+                    }
+                    { $_ -in @("/sleep", "/ngu") } {
+                        Handle-Sleep $chatId
                     }
                     { $_ -in @("/trangthai", "/tt", "/status") } {
                         Handle-Status $chatId
@@ -668,6 +692,7 @@ while ($true) {
                             "/khoamay - Khoa man hinh"
                             "/tatmanhinh - Tat man hinh (may van chay)"
                             "/batmanhinh - Danh thuc man hinh"
+                            "/sleep - Dua may vao che do nghi (/ngu)"
                             "/tatnguon - Tat may sau 7s"
                             "/restart - Khoi dong lai sau 7s"
                             "/huy - Huy tat/restart"
