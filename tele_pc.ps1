@@ -105,20 +105,21 @@ function Update-FromGitHub($notifyChatId) {
     try {
         $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $rawUrl = "https://raw.githubusercontent.com/$Repo/$Branch/tele_pc.ps1?t=$ts"
-        $apiUrl = "https://api.github.com/repos/$Repo/contents/tele_pc.ps1?ref=$Branch"
+        $apiUrl = "https://api.github.com/repos/$Repo/contents/tele_pc.ps1?ref=$Branch&t=$ts"
 
         $newCode = $null
         $lastErr = ""
         $attempts = @()
         if ($GhToken) {
-            $attempts += @{ Url = $rawUrl; Headers = @{ "Cache-Control" = "no-cache"; "Authorization" = "token $GhToken" } }
+            $attempts += @{ Url = $rawUrl; Timeout = 8; Headers = @{ "Cache-Control" = "no-cache"; "Authorization" = "token $GhToken" } }
+            $attempts += @{ Url = $apiUrl; Timeout = 12; Headers = @{ "Accept" = "application/vnd.github.v3.raw"; "User-Agent" = "my-pc-bot"; "Cache-Control" = "no-cache"; "Authorization" = "token $GhToken" } }
         }
-        $attempts += @{ Url = $rawUrl; Headers = @{ "Cache-Control" = "no-cache" } }
-        $attempts += @{ Url = $apiUrl; Headers = @{ "Accept" = "application/vnd.github.v3.raw"; "User-Agent" = "my-pc-bot"; "Cache-Control" = "no-cache" } }
+        $attempts += @{ Url = $rawUrl; Timeout = 8; Headers = @{ "Cache-Control" = "no-cache" } }
+        $attempts += @{ Url = $apiUrl; Timeout = 12; Headers = @{ "Accept" = "application/vnd.github.v3.raw"; "User-Agent" = "my-pc-bot"; "Cache-Control" = "no-cache" } }
 
         foreach ($att in $attempts) {
             try {
-                $resp = Invoke-RestMethod -Uri $att.Url -Headers $att.Headers -TimeoutSec 25
+                $resp = Invoke-RestMethod -Uri $att.Url -Headers $att.Headers -TimeoutSec $att.Timeout
                 if ($resp -is [string] -and $resp -match "getUpdates" -and $resp -match "tele_config\.json") {
                     $newCode = $resp
                     break
@@ -394,6 +395,15 @@ function Init-WinScreen {
         Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential)]
+public struct WinPowerStatus {
+    public byte ACLineStatus;
+    public byte BatteryFlag;
+    public byte BatteryLifePercent;
+    public byte SystemStatusFlag;
+    public uint BatteryLifeTime;
+    public uint BatteryFullLifeTime;
+}
 public static class WinScreen {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
@@ -405,6 +415,8 @@ public static class WinScreen {
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")]
+    public static extern bool GetSystemPowerStatus(out WinPowerStatus sps);
 }
 "@ | Out-Null
         return $true
@@ -553,46 +565,86 @@ function Get-LockStatusText {
 }
 
 function Get-BatterySaverThreshold {
-    try {
-        $qOut = (& powercfg /q SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD 2>$null) -join "`n"
-        $hexMatches = [regex]::Matches($qOut, "0x([0-9a-fA-F]+)")
-        if ($hexMatches.Count -ge 1) {
-            return [Convert]::ToInt32($hexMatches[$hexMatches.Count - 1].Groups[1].Value, 16)
-        }
-    } catch {}
+    $queries = @(
+        @("SUB_ENERGYSAVER", "ESBATTTHRESHOLD"),
+        @("de830923-a562-41af-a086-e3a2c6bad2da", "e69653ca-cf7f-4f05-aa73-cb833fa90ad4")
+    )
+    foreach ($q in $queries) {
+        try {
+            $qOut = (& powercfg /q SCHEME_CURRENT $q[0] $q[1] 2>$null) -join "`n"
+            $hexMatches = [regex]::Matches($qOut, "0x([0-9a-fA-F]+)")
+            if ($hexMatches.Count -ge 1) {
+                return [Convert]::ToInt32($hexMatches[$hexMatches.Count - 1].Groups[1].Value, 16)
+            }
+        } catch {}
+    }
     return -1
 }
 
+function Get-BatterySaverLabel([switch]$Short) {
+    $thresh = Get-BatterySaverThreshold
+    $sysFlag = -1
+    if (Init-WinScreen) {
+        try {
+            $sps = New-Object WinPowerStatus
+            if ([WinScreen]::GetSystemPowerStatus([ref]$sps)) {
+                $sysFlag = [int]$sps.SystemStatusFlag
+            }
+        } catch {}
+    }
+    $rtStatus = ""
+    try {
+        $null = [Windows.System.Power.PowerManager,Windows.System.Power,ContentType=WindowsRuntime]
+        $rtStatus = "$([Windows.System.Power.PowerManager]::EnergySaverStatus)"
+    } catch {}
+
+    if ($sysFlag -eq 1 -or $rtStatus -eq "On" -or $thresh -ge 100) {
+        return $(if ($Short) { "BAT" } else { "DANG BAT" })
+    }
+    if ($sysFlag -eq 0 -or $rtStatus -in @("Off", "Disabled") -or $thresh -ge 0) {
+        if ($Short) { return "TAT" }
+        if ($thresh -ge 0) { return "DANG TAT (nguong $thresh%)" }
+        return "DANG TAT"
+    }
+    return $(if ($Short) { "?" } else { "Khong ro" })
+}
+
 function Handle-BatterySaver($chatId, $action) {
-    $threshold = Get-BatterySaverThreshold
     if ($action -eq "status") {
-        if ($threshold -lt 0) {
-            Send-Tele $chatId "Khong doc duoc trang thai tiet kiem pin."
-        } elseif ($threshold -ge 100) {
-            Send-Tele $chatId "Tiet kiem pin: DANG BAT (nguong $threshold%)."
-        } else {
-            Send-Tele $chatId "Tiet kiem pin: DANG TAT (tu bat khi <= $threshold%)."
-        }
+        $lbl = Get-BatterySaverLabel
+        Send-Tele $chatId "Tiet kiem pin: $lbl"
         return
     }
 
-    $turnOn = if ($action -eq "on") { $true } elseif ($action -eq "off") { $false } else { $threshold -lt 100 }
+    $isOnNow = ((Get-BatterySaverLabel -Short) -eq "BAT")
+    $turnOn = if ($action -eq "on") { $true } elseif ($action -eq "off") { $false } else { -not $isOnNow }
     $val = if ($turnOn) { 100 } else { 0 }
 
-    & powercfg /setdcvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD $val 2>$null | Out-Null
-    $dcExit = $LASTEXITCODE
-    & powercfg /setacvalueindex SCHEME_CURRENT SUB_ENERGYSAVER ESBATTTHRESHOLD $val 2>$null | Out-Null
-    & powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
-    $actExit = $LASTEXITCODE
+    $ok = $false
+    $pairs = @(
+        @("SUB_ENERGYSAVER", "ESBATTTHRESHOLD"),
+        @("de830923-a562-41af-a086-e3a2c6bad2da", "e69653ca-cf7f-4f05-aa73-cb833fa90ad4")
+    )
+    foreach ($p in $pairs) {
+        & powercfg /setdcvalueindex SCHEME_CURRENT $p[0] $p[1] $val 2>$null | Out-Null
+        $dcExit = $LASTEXITCODE
+        & powercfg /setacvalueindex SCHEME_CURRENT $p[0] $p[1] $val 2>$null | Out-Null
+        & powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
+        $actExit = $LASTEXITCODE
+        if ($dcExit -eq 0 -and $actExit -eq 0) {
+            $ok = $true
+            break
+        }
+    }
 
-    if ($dcExit -eq 0 -and $actExit -eq 0) {
+    if ($ok) {
         if ($turnOn) {
             Send-Tele $chatId "Da BAT che do tiet kiem pin! (Nguong: 100%)"
         } else {
             Send-Tele $chatId "Da TAT che do tiet kiem pin! (Nguong: 0%)"
         }
     } else {
-        Send-Tele $chatId "Khong doi duoc tiet kiem pin (co the can quyen Admin hoac may khong ho tro)."
+        Send-Tele $chatId "Khong doi duoc tiet kiem pin (co the can quyen Admin hoac Windows dang cam sac khong ho tro)."
     }
 }
 
@@ -610,8 +662,7 @@ function Handle-Status($chatId) {
         }
     } catch {}
 
-    $saverThresh = Get-BatterySaverThreshold
-    $saverText = if ($saverThresh -lt 0) { "Khong ro" } elseif ($saverThresh -ge 100) { "DANG BAT" } else { "DANG TAT ($saverThresh%)" }
+    $saverText = Get-BatterySaverLabel
 
     $msgOut = @(
         "Trang thai Laptop:"
@@ -907,8 +958,7 @@ function Get-MainPanelText {
     $btState = Get-RadioState "Bluetooth"
     $wifiState = Get-RadioState "WiFi"
     $hsState = Get-HotspotState
-    $saverThresh = Get-BatterySaverThreshold
-    $saverText = if ($saverThresh -lt 0) { "?" } elseif ($saverThresh -ge 100) { "BAT" } else { "TAT" }
+    $saverText = Get-BatterySaverLabel -Short
 
     $batText = "N/A"
     try {
