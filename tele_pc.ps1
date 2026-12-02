@@ -28,6 +28,7 @@ try {
 
 $script:SuppressSendTele = $false
 $script:LastTeleMsg = ""
+$script:AwaitingVolChat = @{}
 
 function Em([int]$cp) {
     return [char]::ConvertFromUtf32($cp)
@@ -805,54 +806,103 @@ using System.Runtime.InteropServices;
 
 [Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IAudioEndpointVolume {
-    int f(); int g(); int h(); int i();
-    int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
-    int j();
-    int GetMasterVolumeLevelScalar(out float pfLevel);
-    int k(); int l(); int m(); int n();
-    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
-    int GetMute(out bool pbMute);
+    [PreserveSig] int RegisterControlChangeNotify(IntPtr pNotify);
+    [PreserveSig] int UnregisterControlChangeNotify(IntPtr pNotify);
+    [PreserveSig] int GetChannelCount(out int pnChannelCount);
+    [PreserveSig] int SetMasterVolumeLevel(float fLevelDB, IntPtr pguidEventContext);
+    [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, IntPtr pguidEventContext);
+    [PreserveSig] int GetMasterVolumeLevel(out float pfLevelDB);
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+    [PreserveSig] int SetChannelVolumeLevel(uint nChannel, float fLevelDB, IntPtr pguidEventContext);
+    [PreserveSig] int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, IntPtr pguidEventContext);
+    [PreserveSig] int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
+    [PreserveSig] int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
+    [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, IntPtr pguidEventContext);
+    [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
 }
 
 [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IMMDevice {
-    int Activate(ref Guid id, int clsCtx, int activationParams, out IAudioEndpointVolume aev);
+    [PreserveSig] int Activate(ref Guid id, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object aev);
 }
 
 [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IMMDeviceEnumerator {
-    int f();
-    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
+    [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
+    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
 }
 
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
 class MMDeviceEnumeratorComObject { }
 
 public static class WinAudio {
-    private static IAudioEndpointVolume Vol() {
-        var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-        IMMDevice dev = null;
-        Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out dev));
-        IAudioEndpointVolume epv = null;
+    private static IAudioEndpointVolume OpenEndpoint(out IMMDeviceEnumerator enumerator, out IMMDevice dev) {
+        enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+        dev = null;
+        int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+        if (hr != 0 || dev == null) {
+            hr = enumerator.GetDefaultAudioEndpoint(0, 0, out dev);
+        }
+        Marshal.ThrowExceptionForHR(hr);
+        object obj = null;
         Guid epvid = typeof(IAudioEndpointVolume).GUID;
-        Marshal.ThrowExceptionForHR(dev.Activate(ref epvid, 23, 0, out epv));
-        return epv;
+        Marshal.ThrowExceptionForHR(dev.Activate(ref epvid, 23, IntPtr.Zero, out obj));
+        return (IAudioEndpointVolume)obj;
+    }
+    private static void CloseCom(object a, object b, object c) {
+        if (a != null && Marshal.IsComObject(a)) Marshal.ReleaseComObject(a);
+        if (b != null && Marshal.IsComObject(b)) Marshal.ReleaseComObject(b);
+        if (c != null && Marshal.IsComObject(c)) Marshal.ReleaseComObject(c);
     }
     public static float GetVolume() {
-        float v = 0;
-        Marshal.ThrowExceptionForHR(Vol().GetMasterVolumeLevelScalar(out v));
-        return v;
+        IMMDeviceEnumerator enumerator = null;
+        IMMDevice dev = null;
+        IAudioEndpointVolume epv = null;
+        try {
+            epv = OpenEndpoint(out enumerator, out dev);
+            float v = 0;
+            Marshal.ThrowExceptionForHR(epv.GetMasterVolumeLevelScalar(out v));
+            return v;
+        } finally {
+            CloseCom(epv, dev, enumerator);
+        }
     }
     public static void SetVolume(float v) {
-        Marshal.ThrowExceptionForHR(Vol().SetMasterVolumeLevelScalar(v, Guid.Empty));
+        if (v < 0f) v = 0f;
+        if (v > 1f) v = 1f;
+        IMMDeviceEnumerator enumerator = null;
+        IMMDevice dev = null;
+        IAudioEndpointVolume epv = null;
+        try {
+            epv = OpenEndpoint(out enumerator, out dev);
+            Marshal.ThrowExceptionForHR(epv.SetMasterVolumeLevelScalar(v, IntPtr.Zero));
+        } finally {
+            CloseCom(epv, dev, enumerator);
+        }
     }
     public static bool GetMute() {
-        bool m = false;
-        Marshal.ThrowExceptionForHR(Vol().GetMute(out m));
-        return m;
+        IMMDeviceEnumerator enumerator = null;
+        IMMDevice dev = null;
+        IAudioEndpointVolume epv = null;
+        try {
+            epv = OpenEndpoint(out enumerator, out dev);
+            bool m = false;
+            Marshal.ThrowExceptionForHR(epv.GetMute(out m));
+            return m;
+        } finally {
+            CloseCom(epv, dev, enumerator);
+        }
     }
     public static void SetMute(bool m) {
-        Marshal.ThrowExceptionForHR(Vol().SetMute(m, Guid.Empty));
+        IMMDeviceEnumerator enumerator = null;
+        IMMDevice dev = null;
+        IAudioEndpointVolume epv = null;
+        try {
+            epv = OpenEndpoint(out enumerator, out dev);
+            Marshal.ThrowExceptionForHR(epv.SetMute(m, IntPtr.Zero));
+        } finally {
+            CloseCom(epv, dev, enumerator);
+        }
     }
 }
 "@ | Out-Null
@@ -860,6 +910,19 @@ public static class WinAudio {
     } catch {
         return $false
     }
+}
+
+function Get-VolumeBar([int]$pct, [bool]$muted) {
+    $pct = [Math]::Max(0, [Math]::Min(100, $pct))
+    $filled = [int][Math]::Round($pct / 10.0)
+    if ($pct -gt 0 -and $filled -eq 0) { $filled = 1 }
+    if ($pct -lt 100 -and $filled -eq 10) { $filled = 9 }
+    $bar = (1..10 | ForEach-Object { if ($_ -le $filled) { [char]0x25B0 } else { [char]0x25B1 } }) -join ""
+    if ($muted) {
+        return "$(Em 0x1F507) [$bar] $pct% (TAT TIENG)"
+    }
+    $icon = if ($pct -eq 0) { Em 0x1F507 } elseif ($pct -le 35) { Em 0x1F508 } elseif ($pct -le 70) { Em 0x1F509 } else { Em 0x1F50A }
+    return "$icon [$bar] $pct%"
 }
 
 function Handle-Audio($chatId, $mode, $arg) {
@@ -876,7 +939,8 @@ function Handle-Audio($chatId, $mode, $arg) {
         if ($mode -eq "unmute") {
             [WinAudio]::SetMute($false)
             $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
-            Send-Tele $chatId "Da BAT TIENG (Unmute)! Am luong: $pct%"
+            $bar = Get-VolumeBar $pct $false
+            Send-Tele $chatId "Da BAT TIENG (Unmute)! Am luong: $pct%`n$bar"
             return
         }
         if ($mode -eq "toggle_mute") {
@@ -894,9 +958,10 @@ function Handle-Audio($chatId, $mode, $arg) {
         $curPct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
         $isMuted = [WinAudio]::GetMute()
 
-        if (-not $arg -or $arg -in @("tt", "status", "check")) {
+        if ([string]::IsNullOrWhiteSpace($arg) -or $arg -in @("tt", "status", "check")) {
+            $bar = Get-VolumeBar $curPct $isMuted
             $mText = if ($isMuted) { "Dang TAT TIENG" } else { "Dang bat tieng" }
-            Send-Tele $chatId "Am luong hien tai: $curPct% ($mText)"
+            Send-Tele $chatId "Am luong hien tai: $curPct% ($mText)`n$bar"
             return
         }
 
@@ -910,7 +975,7 @@ function Handle-Audio($chatId, $mode, $arg) {
         } elseif ($arg -match '^(\d+)%?$') {
             $newPct = [int]$Matches[1]
         } else {
-            Send-Tele $chatId "Cu phap: /amluong [0-100 | +10 | -10 | tang | giam | tt]"
+            Send-Tele $chatId "Cu phap: /amluong [0-100 | +5 | -5 | tang | giam | tt]"
             return
         }
 
@@ -918,8 +983,11 @@ function Handle-Audio($chatId, $mode, $arg) {
         [WinAudio]::SetVolume([float]($newPct / 100.0))
         if ($newPct -gt 0 -and $isMuted) {
             [WinAudio]::SetMute($false)
+            $isMuted = $false
         }
-        Send-Tele $chatId "Da dat am luong: $newPct%"
+        $actualPct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+        $bar = Get-VolumeBar $actualPct $isMuted
+        Send-Tele $chatId "Da dat am luong: $actualPct%`n$bar"
     } catch {
         Send-Tele $chatId "Loi am thanh: $($_.Exception.Message)"
     }
@@ -1101,16 +1169,16 @@ function Get-MainPanelText {
 function Get-MediaPanelText {
     $eMusic = Em 0x1F3B5
     $eVol = Em 0x1F50A
-    $eMute = Em 0x1F507
     $now = (Get-Date).ToString("HH:mm:ss")
 
     $volLine = "$eVol Am luong: ?"
     if (Init-WinAudio) {
-        $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
-        if ([WinAudio]::GetMute()) {
-            $volLine = "$eMute Am luong: $pct% (Dang TAT TIENG)"
-        } else {
-            $volLine = "$eVol Am luong: $pct%"
+        try {
+            $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+            $isMuted = [WinAudio]::GetMute()
+            $volLine = Get-VolumeBar $pct $isMuted
+        } catch {
+            $volLine = "$eVol Am luong: Loi doc"
         }
     }
 
@@ -1151,10 +1219,50 @@ function Get-MainKeyboard {
 }
 
 function Get-MediaKeyboard {
+    $curPct = -1
+    $isMuted = $false
+    if (Init-WinAudio) {
+        try {
+            $curPct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+            $isMuted = [WinAudio]::GetMute()
+        } catch {}
+    }
+
+    $rowScale1 = @()
+    foreach ($p in @(0, 10, 20, 30, 40, 50)) {
+        $label = if ($curPct -eq $p) { "[$p%]" } else { "$p%" }
+        $rowScale1 += (Btn $label "aud:v:$p")
+    }
+
+    $rowScale2 = @()
+    foreach ($p in @(60, 70, 80, 90, 100)) {
+        $label = if ($curPct -eq $p) { "[$p%]" } else { "$p%" }
+        $rowScale2 += (Btn $label "aud:v:$p")
+    }
+
+    $rowStep = @(
+        (Btn "-10" "aud:d:-10"),
+        (Btn "-5" "aud:d:-5"),
+        (Btn "-1" "aud:d:-1"),
+        (Btn "+1" "aud:d:+1"),
+        (Btn "+5" "aud:d:+5"),
+        (Btn "+10" "aud:d:+10")
+    )
+
+    $muteBtnLabel = if ($isMuted -and $curPct -ge 0) {
+        "$(Em 0x1F50A) Bat tieng ($curPct%)"
+    } elseif ($isMuted) {
+        "$(Em 0x1F50A) Bat tieng"
+    } else {
+        "$(Em 0x1F507) Tat tieng"
+    }
+
     $rows = @(
         @( (Btn "$(Em 0x23EE) Lui" "med:prev"), (Btn "$(Em 0x23EF) Play/Pause" "med:pp"), (Btn "$(Em 0x23ED) Tiep" "med:next") ),
-        @( (Btn "$(Em 0x1F509) -10%" "aud:v-10"), (Btn "$(Em 0x1F507) Mute/Unmute" "aud:mute"), (Btn "$(Em 0x1F50A) +10%" "aud:v+10") ),
-        @( (Btn "20%" "aud:v20"), (Btn "50%" "aud:v50"), (Btn "80%" "aud:v80") ),
+        $rowScale1,
+        $rowScale2,
+        $rowStep,
+        @( (Btn $muteBtnLabel "aud:mute"), (Btn "$(Em 0x1F522) Nhap so %" "aud:custom") ),
         @( (Btn "$(Em 0x1F504) Lam moi" "ui:media"), (Btn "$(Em 0x2B05) Bang chinh" "ui:main") )
     )
     return @{ inline_keyboard = $rows }
@@ -1303,6 +1411,31 @@ function Handle-Callback($cb) {
                 Answer-Callback $cbId $toast
                 Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
             }
+            "aud:custom" {
+                $script:AwaitingVolChat["$chatId"] = @{
+                    PanelMsgId = $msgId
+                    Expires    = (Get-Date).AddMinutes(2)
+                }
+                Answer-Callback $cbId "Hay nhap so 0-100 hoac +5 / -5 trong chat!"
+                $promptMarkup = @{
+                    force_reply             = $true
+                    input_field_placeholder = "Nhap 0-100 (vd: 35) hoac +5 / -5"
+                }
+                Send-TeleMarkup $chatId "Nhap muc am luong ban muon (0-100), hoac tang/giam (vd: +5, -5).`nGui /huy de bo qua." $promptMarkup
+            }
+            { $_ -match '^aud:v:(\d+)$' } {
+                $target = "$($Matches[1])"
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" $target }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            { $_ -match '^aud:d:([+-]?\d+)$' } {
+                $delta = [int]$Matches[1]
+                $deltaArg = if ($delta -ge 0) { "+$delta" } else { "$delta" }
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" $deltaArg }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
             "aud:v-10" {
                 $toast = Run-SilentAction { Handle-Audio $chatId "volume" "-10" }
                 Answer-Callback $cbId $toast
@@ -1371,7 +1504,34 @@ while ($true) {
                 if ($uid -ne $AllowedUserId) { continue }
 
                 $chatId = $msg.chat.id
-                $parts = $msg.text.Trim() -split "\s+"
+                $rawText = $msg.text.Trim()
+                $chatKey = "$chatId"
+                if ($script:AwaitingVolChat.ContainsKey($chatKey)) {
+                    $pending = $script:AwaitingVolChat[$chatKey]
+                    if ((Get-Date) -gt $pending.Expires) {
+                        $script:AwaitingVolChat.Remove($chatKey)
+                    } elseif ($rawText -match '^(/?huy|cancel|thoat)$') {
+                        $script:AwaitingVolChat.Remove($chatKey)
+                        Send-Tele $chatId "Da huy nhap am luong."
+                        continue
+                    } elseif (-not $rawText.StartsWith("/")) {
+                        if ($rawText -match '^([+-]?\d{1,3})%?$') {
+                            $script:AwaitingVolChat.Remove($chatKey)
+                            Handle-Audio $chatId "volume" $rawText
+                            if ($pending.PanelMsgId) {
+                                Edit-TeleMarkup $chatId $pending.PanelMsgId (Get-MediaPanelText) (Get-MediaKeyboard)
+                            }
+                            continue
+                        } else {
+                            Send-Tele $chatId "Vui long nhap so tu 0-100 (vd: 35) hoac +5 / -5, hoac gui /huy de thoat."
+                            continue
+                        }
+                    } else {
+                        $script:AwaitingVolChat.Remove($chatKey)
+                    }
+                }
+
+                $parts = $rawText -split "\s+"
                 $cmd = $parts[0].ToLower()
                 if ($cmd -match "^(/[^@]+)@") { $cmd = $Matches[1] }
                 $arg = if ($parts.Count -gt 1) { $parts[1].ToLower() } else { "" }
@@ -1536,7 +1696,7 @@ while ($true) {
                             "/phatsong [bat|tat|tt] - Bat/tat Diem phat song (/bathotspot, /tathotspot)"
                             "/tietkiempin [bat|tat|tt] - Bat/tat Tiet kiem pin"
                             "/nhac [tiep|lui|tt] - Play/Pause nhac (/tiep, /lui, /dangphat)"
-                            "/amluong [0-100|+10|-10] - Chinh am luong (/tatam, /batam)"
+                            "/amluong [0-100|+5|-5] - Chinh am luong (/media de keo thanh)"
                             "/capnhat - Cap nhat bot tu GitHub"
                         ) -join "`n"
                         Send-Tele $chatId $helpMsg
