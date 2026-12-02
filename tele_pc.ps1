@@ -19,6 +19,13 @@ $GhToken = $cfg.gh_token
 $BaseUrl = "https://api.telegram.org/bot$Token"
 $Offset = 0
 
+# Dung cac tien trinh bot cu neu dang chay trung de tranh xung dot getUpdates
+try {
+    Get-WmiObject -Class Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like "*tele_pc.ps1*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
+
 $script:SuppressSendTele = $false
 $script:LastTeleMsg = ""
 
