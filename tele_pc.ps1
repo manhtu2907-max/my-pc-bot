@@ -19,11 +19,74 @@ $GhToken = $cfg.gh_token
 $BaseUrl = "https://api.telegram.org/bot$Token"
 $Offset = 0
 
+$script:SuppressSendTele = $false
+$script:LastTeleMsg = ""
+
+function Em([int]$cp) {
+    return [char]::ConvertFromUtf32($cp)
+}
+
+function Btn([string]$text, [string]$data) {
+    return @{ text = $text; callback_data = $data }
+}
+
 function Send-Tele($chatId, $text) {
+    $script:LastTeleMsg = $text
+    if ($script:SuppressSendTele) { return }
     try {
         $body = @{ chat_id = $chatId; text = $text } | ConvertTo-Json -Compress
         $utf8Body = [System.Text.Encoding]::UTF8.GetBytes($body)
         Invoke-RestMethod -Uri "$BaseUrl/sendMessage" -Method Post -ContentType "application/json; charset=utf-8" -Body $utf8Body -TimeoutSec 10 | Out-Null
+    } catch {}
+}
+
+function Send-TeleMarkup($chatId, $text, $markup) {
+    try {
+        $payload = @{ chat_id = $chatId; text = $text }
+        if ($markup) { $payload["reply_markup"] = $markup }
+        $body = $payload | ConvertTo-Json -Depth 10 -Compress
+        $utf8Body = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri "$BaseUrl/sendMessage" -Method Post -ContentType "application/json; charset=utf-8" -Body $utf8Body -TimeoutSec 10 | Out-Null
+    } catch {}
+}
+
+function Edit-TeleMarkup($chatId, $msgId, $text, $markup) {
+    try {
+        $payload = @{ chat_id = $chatId; message_id = $msgId; text = $text }
+        if ($markup) { $payload["reply_markup"] = $markup }
+        $body = $payload | ConvertTo-Json -Depth 10 -Compress
+        $utf8Body = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri "$BaseUrl/editMessageText" -Method Post -ContentType "application/json; charset=utf-8" -Body $utf8Body -TimeoutSec 10 | Out-Null
+    } catch {}
+}
+
+function Answer-Callback($cbId, $text) {
+    try {
+        $payload = @{ callback_query_id = $cbId }
+        if ($text) {
+            if ($text.Length -gt 180) { $text = $text.Substring(0, 177) + "..." }
+            $payload["text"] = $text
+        }
+        $body = $payload | ConvertTo-Json -Compress
+        $utf8Body = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri "$BaseUrl/answerCallbackQuery" -Method Post -ContentType "application/json; charset=utf-8" -Body $utf8Body -TimeoutSec 5 | Out-Null
+    } catch {}
+}
+
+function Register-BotCommands {
+    try {
+        $cmds = @(
+            @{ command = "menu"; description = "Mo bang dieu khien nut bam" }
+            @{ command = "media"; description = "Bang dieu khien nhac va loa" }
+            @{ command = "trangthai"; description = "Xem trang thai laptop" }
+            @{ command = "nhac"; description = "Play / Pause nhac" }
+            @{ command = "dangphat"; description = "Xem bai dang phat" }
+            @{ command = "help"; description = "Danh sach tat ca lenh" }
+            @{ command = "capnhat"; description = "Cap nhat bot tu GitHub" }
+        )
+        $body = @{ commands = $cmds } | ConvertTo-Json -Depth 5 -Compress
+        $utf8Body = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri "$BaseUrl/setMyCommands" -Method Post -ContentType "application/json; charset=utf-8" -Body $utf8Body -TimeoutSec 10 | Out-Null
     } catch {}
 }
 
@@ -795,6 +858,301 @@ function Handle-Media($chatId, $action) {
     }
 }
 
+function Get-HotspotState {
+    if (-not (Init-WinRT)) { return "Khong ro" }
+    try {
+        $null = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+        $null = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager,Windows.Networking.NetworkOperators,ContentType=WindowsRuntime]
+        $connProfile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+        if (-not $connProfile) { return "Khong mang" }
+        $tethering = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($connProfile)
+        if (-not $tethering) { return "Khong ho tro" }
+        return "$($tethering.TetheringOperationalState)"
+    } catch {
+        return "Khong ro"
+    }
+}
+
+function Get-MainPanelText {
+    $lockText = Get-LockStatusText
+    $btState = Get-RadioState "Bluetooth"
+    $wifiState = Get-RadioState "WiFi"
+    $hsState = Get-HotspotState
+    $saverThresh = Get-BatterySaverThreshold
+    $saverText = if ($saverThresh -lt 0) { "?" } elseif ($saverThresh -ge 100) { "BAT" } else { "TAT" }
+
+    $batText = "N/A"
+    try {
+        $bat = Get-WmiObject -Class Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($bat) {
+            $chg = if ($bat.BatteryStatus -eq 2) { "Sac" } else { "Pin" }
+            $batText = "$($bat.EstimatedChargeRemaining)% ($chg)"
+        }
+    } catch {}
+
+    $volText = "?"
+    if (Init-WinAudio) {
+        $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+        $volText = if ([WinAudio]::GetMute()) { "Mute ($pct%)" } else { "$pct%" }
+    }
+
+    $monText = if ($script:ScreenBlackoutProc -and -not $script:ScreenBlackoutProc.HasExited) { "Dang tat toi" } else { "Dang bat" }
+    $now = (Get-Date).ToString("HH:mm:ss")
+
+    $ePc = Em 0x1F4BB
+    $eLock = Em 0x1F512
+    $eBat = Em 0x1F50B
+    $eNet = Em 0x1F4F6
+    $eBt = Em 0x1F535
+    $eHs = Em 0x1F4E1
+    $eLeaf = Em 0x1F343
+    $eVol = Em 0x1F50A
+    $eMon = Em 0x1F5A5
+
+    return @(
+        "$ePc BANG DIEU KHIEN LAPTOP"
+        "$eLock Trang thai: $lockText"
+        "$eMon Man hinh: $monText | $eBat Pin: $batText"
+        "$eNet Wi-Fi: $wifiState | $eBt BT: $btState | $eHs Phat song: $hsState"
+        "$eLeaf Tiet kiem pin: $saverText | $eVol Am luong: $volText"
+        "Cap nhat: $now"
+    ) -join "`n"
+}
+
+function Get-MediaPanelText {
+    $eMusic = Em 0x1F3B5
+    $eVol = Em 0x1F50A
+    $eMute = Em 0x1F507
+    $now = (Get-Date).ToString("HH:mm:ss")
+
+    $volLine = "$eVol Am luong: ?"
+    if (Init-WinAudio) {
+        $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+        if ([WinAudio]::GetMute()) {
+            $volLine = "$eMute Am luong: $pct% (Dang TAT TIENG)"
+        } else {
+            $volLine = "$eVol Am luong: $pct%"
+        }
+    }
+
+    $st = "Khong co trinh phat"
+    $track = "(Chua phat bai nao)"
+    $session = Get-MediaSession
+    if ($session) {
+        try {
+            $info = $session.GetPlaybackInfo()
+            if ($info) { $st = "$($info.PlaybackStatus)" }
+            $props = Await-WinRT ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+            $title = if ($props -and $props.Title) { $props.Title.Trim() } else { "" }
+            $artist = if ($props -and $props.Artist) { $props.Artist.Trim() } else { "" }
+            if ($title -and $artist) { $track = "$title - $artist" }
+            elseif ($title) { $track = $title }
+        } catch {}
+    }
+
+    return @(
+        "$eMusic DIEU KHIEN NHAC & AM THANH"
+        "Trang thai: $st"
+        "Bai: $track"
+        "$volLine"
+        "Cap nhat: $now"
+    ) -join "`n"
+}
+
+function Get-MainKeyboard {
+    $rows = @(
+        @( (Btn "$(Em 0x1F3B5) Nhac & Loa" "ui:media"), (Btn "$(Em 0x1F504) Lam moi" "ui:main") ),
+        @( (Btn "$(Em 0x1F535) Bluetooth" "act:bt"), (Btn "$(Em 0x1F4E1) Phat song" "act:hs") ),
+        @( (Btn "$(Em 0x1F343) Tiet kiem pin" "act:tkp"), (Btn "$(Em 0x1F4F6) Tat Wi-Fi" "act:wifi_ask") ),
+        @( (Btn "$(Em 0x1F5A5) Tat man hinh" "act:mon_off"), (Btn "$(Em 0x1F4A1) Bat man hinh" "act:mon_on") ),
+        @( (Btn "$(Em 0x1F512) Khoa may" "act:lock"), (Btn "$(Em 0x1F634) Sleep" "act:sleep_ask") ),
+        @( (Btn "$(Em 0x1F501) Restart (7s)" "act:restart_ask"), (Btn "$(Em 0x1F534) Tat nguon (7s)" "act:shut_ask") )
+    )
+    return @{ inline_keyboard = $rows }
+}
+
+function Get-MediaKeyboard {
+    $rows = @(
+        @( (Btn "$(Em 0x23EE) Lui" "med:prev"), (Btn "$(Em 0x23EF) Play/Pause" "med:pp"), (Btn "$(Em 0x23ED) Tiep" "med:next") ),
+        @( (Btn "$(Em 0x1F509) -10%" "aud:v-10"), (Btn "$(Em 0x1F507) Mute/Unmute" "aud:mute"), (Btn "$(Em 0x1F50A) +10%" "aud:v+10") ),
+        @( (Btn "20%" "aud:v20"), (Btn "50%" "aud:v50"), (Btn "80%" "aud:v80") ),
+        @( (Btn "$(Em 0x1F504) Lam moi" "ui:media"), (Btn "$(Em 0x2B05) Bang chinh" "ui:main") )
+    )
+    return @{ inline_keyboard = $rows }
+}
+
+function Get-ConfirmKeyboard($confirmData, $confirmLabel) {
+    $rows = @(
+        @( (Btn "$(Em 0x2705) $confirmLabel" $confirmData) ),
+        @( (Btn "$(Em 0x274C) Huy / Quay lai" "ui:main") )
+    )
+    return @{ inline_keyboard = $rows }
+}
+
+function Get-AbortShutdownKeyboard {
+    $rows = @(
+        @( (Btn "$(Em 0x1F6D1) HUY TAT / RESTART NGAY" "act:abort") ),
+        @( (Btn "$(Em 0x2B05) Ve bang chinh" "ui:main") )
+    )
+    return @{ inline_keyboard = $rows }
+}
+
+function Run-SilentAction($sb) {
+    $script:SuppressSendTele = $true
+    $script:LastTeleMsg = ""
+    try {
+        & $sb
+    } finally {
+        $script:SuppressSendTele = $false
+    }
+    if ($script:LastTeleMsg) {
+        return ($script:LastTeleMsg -split "`n")[0]
+    }
+    return "Xong!"
+}
+
+function Handle-Callback($cb) {
+    try {
+        if (-not $cb -or -not $cb.from -or -not $cb.message) { return }
+        $uid = [long]$cb.from.id
+        if ($uid -ne $AllowedUserId) { return }
+
+        $cbId = $cb.id
+        $data = "$($cb.data)"
+        $chatId = $cb.message.chat.id
+        $msgId = $cb.message.message_id
+
+        switch ($data) {
+            "ui:main" {
+                Answer-Callback $cbId ""
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "ui:media" {
+                Answer-Callback $cbId ""
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "act:bt" {
+                $toast = Run-SilentAction { Handle-Radio $chatId "Bluetooth" "Bluetooth" "toggle" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:hs" {
+                $toast = Run-SilentAction { Handle-Hotspot $chatId "toggle" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:tkp" {
+                $toast = Run-SilentAction { Handle-BatterySaver $chatId "toggle" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:mon_off" {
+                $toast = Run-SilentAction { Handle-Monitor $chatId "off" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:mon_on" {
+                $toast = Run-SilentAction { Handle-Monitor $chatId "on" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:lock" {
+                Start-Process "rundll32.exe" -ArgumentList "user32.dll,LockWorkStation" -NoNewWindow
+                Start-Sleep -Milliseconds 400
+                Answer-Callback $cbId "Da khoa man hinh!"
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:wifi_ask" {
+                Answer-Callback $cbId ""
+                Edit-TeleMarkup $chatId $msgId "$(Em 0x26A0) Tat Wi-Fi se lam bot mat ket noi (tru khi cam day LAN). Ban chac chan muon tat Wi-Fi?" (Get-ConfirmKeyboard "act:wifi_off" "Xac nhan TAT Wi-Fi")
+            }
+            "act:wifi_off" {
+                Answer-Callback $cbId "Dang tat Wi-Fi..."
+                Edit-TeleMarkup $chatId $msgId "Dang TAT Wi-Fi... (Bot se mat ket noi neu khong co day LAN)" (Get-MainKeyboard)
+                $null = Run-SilentAction { Handle-Radio $chatId "WiFi" "Wi-Fi" "off" }
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "act:sleep_ask" {
+                Answer-Callback $cbId ""
+                Edit-TeleMarkup $chatId $msgId "$(Em 0x26A0) Dua laptop vao che do nghi (Sleep)? Bot se tam dung cho den khi ban mo lai may." (Get-ConfirmKeyboard "act:sleep_go" "Xac nhan SLEEP")
+            }
+            "act:sleep_go" {
+                Answer-Callback $cbId "Dang dua may vao Sleep..."
+                Edit-TeleMarkup $chatId $msgId "Dang dua laptop vao che do nghi (Sleep)..." (Get-MainKeyboard)
+                $null = Run-SilentAction { Handle-Sleep $chatId }
+            }
+            "act:restart_ask" {
+                Answer-Callback $cbId ""
+                Edit-TeleMarkup $chatId $msgId "$(Em 0x26A0) Ban chac chan muon KHOI DONG LAI laptop (dem nguoc 7s)?" (Get-ConfirmKeyboard "act:restart_go" "Xac nhan RESTART")
+            }
+            "act:restart_go" {
+                Start-Process "shutdown.exe" -ArgumentList "/r /f /t 7" -NoNewWindow
+                Answer-Callback $cbId "Dang khoi dong lai sau 7 giay!"
+                Edit-TeleMarkup $chatId $msgId "$(Em 0x26A0) Dang khoi dong lai sau 7 giay! Bam nut ben duoi de huy:" (Get-AbortShutdownKeyboard)
+            }
+            "act:shut_ask" {
+                Answer-Callback $cbId ""
+                Edit-TeleMarkup $chatId $msgId "$(Em 0x26A0) Ban chac chan muon TAT NGUON laptop (dem nguoc 7s)?" (Get-ConfirmKeyboard "act:shut_go" "Xac nhan TAT NGUON")
+            }
+            "act:shut_go" {
+                Start-Process "shutdown.exe" -ArgumentList "/s /f /t 7" -NoNewWindow
+                Answer-Callback $cbId "Dang tat nguon sau 7 giay!"
+                Edit-TeleMarkup $chatId $msgId "$(Em 0x26A0) Dang tat nguon sau 7 giay! Bam nut ben duoi de huy:" (Get-AbortShutdownKeyboard)
+            }
+            "act:abort" {
+                Start-Process "shutdown.exe" -ArgumentList "/a" -NoNewWindow
+                Answer-Callback $cbId "Da huy lenh tat/khoi dong lai!"
+                Edit-TeleMarkup $chatId $msgId (Get-MainPanelText) (Get-MainKeyboard)
+            }
+            "med:pp" {
+                $toast = Run-SilentAction { Handle-Media $chatId "playpause" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "med:next" {
+                $toast = Run-SilentAction { Handle-Media $chatId "next" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "med:prev" {
+                $toast = Run-SilentAction { Handle-Media $chatId "prev" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "aud:mute" {
+                $toast = Run-SilentAction { Handle-Audio $chatId "toggle_mute" "" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "aud:v-10" {
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" "-10" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "aud:v+10" {
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" "+10" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "aud:v20" {
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" "20" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "aud:v50" {
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" "50" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+            "aud:v80" {
+                $toast = Run-SilentAction { Handle-Audio $chatId "volume" "80" }
+                Answer-Callback $cbId $toast
+                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            }
+        }
+    } catch {}
+}
+
 if ($NotifyChatId) {
     Start-Sleep -Seconds 1
 } else {
@@ -811,8 +1169,10 @@ try {
     }
 } catch {}
 
+Register-BotCommands
+
 if ($NotifyChatId) {
-    Send-Tele $NotifyChatId "Bot da cap nhat va khoi dong lai xong! San sang nhan lenh."
+    Send-TeleMarkup $NotifyChatId (Get-MainPanelText) (Get-MainKeyboard)
 }
 
 while ($true) {
@@ -821,6 +1181,10 @@ while ($true) {
         if ($res.ok -and $res.result.Count -gt 0) {
             foreach ($u in $res.result) {
                 $Offset = $u.update_id + 1
+                if ($u.callback_query) {
+                    Handle-Callback $u.callback_query
+                    continue
+                }
                 $msg = $u.message
                 if (-not $msg -or -not $msg.text) { continue }
 
@@ -834,6 +1198,12 @@ while ($true) {
                 $arg = if ($parts.Count -gt 1) { $parts[1].ToLower() } else { "" }
 
                 switch ($cmd) {
+                    { $_ -in @("/menu", "/panel", "/bang", "/dieukhien", "/start") } {
+                        Send-TeleMarkup $chatId (Get-MainPanelText) (Get-MainKeyboard)
+                    }
+                    "/media" {
+                        Send-TeleMarkup $chatId (Get-MediaPanelText) (Get-MediaKeyboard)
+                    }
                     "/ping" {
                         Send-Tele $chatId "Laptop dang bat!"
                     }
@@ -968,9 +1338,11 @@ while ($true) {
                     { $_ -in @("/batam", "/unmute") } {
                         Handle-Audio $chatId "unmute" ""
                     }
-                    { $_ -in @("/help", "/lenh", "/start") } {
+                    { $_ -in @("/help", "/lenh") } {
                         $helpMsg = @(
                             "Danh sach lenh dieu khien Laptop:"
+                            "/menu - Mo giao dien nut bam dieu khien"
+                            "/media - Mo giao dien nhac & am luong"
                             "/ping - Kiem tra may dang bat"
                             "/trangthai - Xem may dang khoa/mo, pin, mang..."
                             "/khoamay - Khoa man hinh"
