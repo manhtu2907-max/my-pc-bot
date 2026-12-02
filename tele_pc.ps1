@@ -98,12 +98,34 @@ function Update-FromGitHub($notifyChatId) {
     try {
         $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         $rawUrl = "https://raw.githubusercontent.com/$Repo/$Branch/tele_pc.ps1?t=$ts"
-        $headers = @{ "Cache-Control" = "no-cache" }
-        if ($GhToken) { $headers["Authorization"] = "token $GhToken" }
+        $apiUrl = "https://api.github.com/repos/$Repo/contents/tele_pc.ps1?ref=$Branch"
 
-        $newCode = Invoke-RestMethod -Uri $rawUrl -Headers $headers -TimeoutSec 15
-        if ($newCode -isnot [string] -or $newCode -notmatch "getUpdates" -or $newCode -notmatch "tele_config\.json") {
-            if ($notifyChatId) { Send-Tele $notifyChatId "Loi: File tren GitHub khong hop le." }
+        $newCode = $null
+        $lastErr = ""
+        $attempts = @()
+        if ($GhToken) {
+            $attempts += @{ Url = $rawUrl; Headers = @{ "Cache-Control" = "no-cache"; "Authorization" = "token $GhToken" } }
+        }
+        $attempts += @{ Url = $rawUrl; Headers = @{ "Cache-Control" = "no-cache" } }
+        $attempts += @{ Url = $apiUrl; Headers = @{ "Accept" = "application/vnd.github.v3.raw"; "User-Agent" = "my-pc-bot"; "Cache-Control" = "no-cache" } }
+
+        foreach ($att in $attempts) {
+            try {
+                $resp = Invoke-RestMethod -Uri $att.Url -Headers $att.Headers -TimeoutSec 25
+                if ($resp -is [string] -and $resp -match "getUpdates" -and $resp -match "tele_config\.json") {
+                    $newCode = $resp
+                    break
+                }
+            } catch {
+                $lastErr = $_.Exception.Message
+            }
+        }
+
+        if (-not $newCode) {
+            if ($notifyChatId) {
+                $errDetail = if ($lastErr) { " ($lastErr)" } else { "" }
+                Send-Tele $notifyChatId "Cap nhat that bai$errDetail"
+            }
             return $false
         }
 
@@ -124,7 +146,7 @@ function Update-FromGitHub($notifyChatId) {
         Start-Process "powershell.exe" -ArgumentList $psArgs -WindowStyle Hidden
         return $true
     } catch {
-        if ($notifyChatId) { Send-Tele $notifyChatId "Cap nhat that bai (kiem tra mang/ten repo)." }
+        if ($notifyChatId) { Send-Tele $notifyChatId "Cap nhat that bai: $($_.Exception.Message)" }
         return $false
     }
 }
