@@ -22,7 +22,8 @@ $Offset = 0
 function Send-Tele($chatId, $text) {
     try {
         $body = @{ chat_id = $chatId; text = $text } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Uri "$BaseUrl/sendMessage" -Method Post -ContentType "application/json; charset=utf-8" -Body $body -TimeoutSec 10 | Out-Null
+        $utf8Body = [System.Text.Encoding]::UTF8.GetBytes($body)
+        Invoke-RestMethod -Uri "$BaseUrl/sendMessage" -Method Post -ContentType "application/json; charset=utf-8" -Body $utf8Body -TimeoutSec 10 | Out-Null
     } catch {}
 }
 
@@ -307,6 +308,8 @@ public static class WinScreen {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern void mouse_event(int dwFlags, int dx, int dy, int dwData, IntPtr dwExtraInfo);
     [DllImport("user32.dll")]
+    public static extern void keybd_event(byte bVk, byte bScan, int dwFlags, IntPtr dwExtraInfo);
+    [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -550,6 +553,248 @@ function Handle-Sleep($chatId) {
     }
 }
 
+function Init-WinAudio {
+    if ('WinAudio' -as [type]) { return $true }
+    try {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioEndpointVolume {
+    int f(); int g(); int h(); int i();
+    int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
+    int j();
+    int GetMasterVolumeLevelScalar(out float pfLevel);
+    int k(); int l(); int m(); int n();
+    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
+    int GetMute(out bool pbMute);
+}
+
+[Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDevice {
+    int Activate(ref Guid id, int clsCtx, int activationParams, out IAudioEndpointVolume aev);
+}
+
+[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMDeviceEnumerator {
+    int f();
+    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
+}
+
+[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+class MMDeviceEnumeratorComObject { }
+
+public static class WinAudio {
+    private static IAudioEndpointVolume Vol() {
+        var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+        IMMDevice dev = null;
+        Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out dev));
+        IAudioEndpointVolume epv = null;
+        Guid epvid = typeof(IAudioEndpointVolume).GUID;
+        Marshal.ThrowExceptionForHR(dev.Activate(ref epvid, 23, 0, out epv));
+        return epv;
+    }
+    public static float GetVolume() {
+        float v = 0;
+        Marshal.ThrowExceptionForHR(Vol().GetMasterVolumeLevelScalar(out v));
+        return v;
+    }
+    public static void SetVolume(float v) {
+        Marshal.ThrowExceptionForHR(Vol().SetMasterVolumeLevelScalar(v, Guid.Empty));
+    }
+    public static bool GetMute() {
+        bool m = false;
+        Marshal.ThrowExceptionForHR(Vol().GetMute(out m));
+        return m;
+    }
+    public static void SetMute(bool m) {
+        Marshal.ThrowExceptionForHR(Vol().SetMute(m, Guid.Empty));
+    }
+}
+"@ | Out-Null
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Handle-Audio($chatId, $mode, $arg) {
+    if (-not (Init-WinAudio)) {
+        Send-Tele $chatId "Loi: Khong khoi tao duoc bo dieu khien am thanh Windows."
+        return
+    }
+    try {
+        if ($mode -eq "mute") {
+            [WinAudio]::SetMute($true)
+            Send-Tele $chatId "Da TAT TIENG (Mute) toan bo may!"
+            return
+        }
+        if ($mode -eq "unmute") {
+            [WinAudio]::SetMute($false)
+            $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+            Send-Tele $chatId "Da BAT TIENG (Unmute)! Am luong: $pct%"
+            return
+        }
+        if ($mode -eq "toggle_mute") {
+            $newMute = -not ([WinAudio]::GetMute())
+            [WinAudio]::SetMute($newMute)
+            if ($newMute) {
+                Send-Tele $chatId "Da TAT TIENG (Mute)!"
+            } else {
+                $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+                Send-Tele $chatId "Da BAT TIENG! Am luong: $pct%"
+            }
+            return
+        }
+
+        $curPct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+        $isMuted = [WinAudio]::GetMute()
+
+        if (-not $arg -or $arg -in @("tt", "status", "check")) {
+            $mText = if ($isMuted) { "Dang TAT TIENG" } else { "Dang bat tieng" }
+            Send-Tele $chatId "Am luong hien tai: $curPct% ($mText)"
+            return
+        }
+
+        $newPct = $null
+        if ($arg -in @("tang", "up", "+")) {
+            $newPct = $curPct + 10
+        } elseif ($arg -in @("giam", "down", "-")) {
+            $newPct = $curPct - 10
+        } elseif ($arg -match '^([+-]\d+)%?$') {
+            $newPct = $curPct + [int]$Matches[1]
+        } elseif ($arg -match '^(\d+)%?$') {
+            $newPct = [int]$Matches[1]
+        } else {
+            Send-Tele $chatId "Cu phap: /amluong [0-100 | +10 | -10 | tang | giam | tt]"
+            return
+        }
+
+        $newPct = [Math]::Max(0, [Math]::Min(100, $newPct))
+        [WinAudio]::SetVolume([float]($newPct / 100.0))
+        if ($newPct -gt 0 -and $isMuted) {
+            [WinAudio]::SetMute($false)
+        }
+        Send-Tele $chatId "Da dat am luong: $newPct%"
+    } catch {
+        Send-Tele $chatId "Loi am thanh: $($_.Exception.Message)"
+    }
+}
+
+function Send-MediaKey([byte]$vk) {
+    if (-not (Init-WinScreen)) { return $false }
+    try {
+        [WinScreen]::keybd_event($vk, 0, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 30
+        [WinScreen]::keybd_event($vk, 0, 2, [IntPtr]::Zero)
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Get-MediaSession {
+    if (-not (Init-WinRT)) { return $null }
+    try {
+        $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]
+        $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties,Windows.Media.Control,ContentType=WindowsRuntime]
+        $mgr = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+        if (-not $mgr) { return $null }
+        return $mgr.GetCurrentSession()
+    } catch {
+        return $null
+    }
+}
+
+function Handle-Media($chatId, $action) {
+    try {
+        $session = Get-MediaSession
+
+        if ($action -eq "status") {
+            $volLine = ""
+            if (Init-WinAudio) {
+                $pct = [int][Math]::Round([WinAudio]::GetVolume() * 100)
+                $mText = if ([WinAudio]::GetMute()) { "Dang Mute" } else { "Bat tieng" }
+                $volLine = "`nAm luong: $pct% ($mText)"
+            }
+            if (-not $session) {
+                Send-Tele $chatId "Khong co trinh phat nhac nao dang mo.$volLine"
+                return
+            }
+            $info = $session.GetPlaybackInfo()
+            $st = if ($info) { "$($info.PlaybackStatus)" } else { "Khong ro" }
+            $props = Await-WinRT ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+            $title = if ($props -and $props.Title) { $props.Title.Trim() } else { "" }
+            $artist = if ($props -and $props.Artist) { $props.Artist.Trim() } else { "" }
+            $track = if ($title -and $artist) { "$title - $artist" } elseif ($title) { $title } else { "(Khong co ten bai)" }
+            Send-Tele $chatId "Trang thai: $st`nBai: $track$volLine"
+            return
+        }
+
+        $vkMap = @{
+            "playpause" = [byte]0xB3
+            "play"      = [byte]0xB3
+            "pause"     = [byte]0xB3
+            "next"      = [byte]0xB0
+            "prev"      = [byte]0xB1
+            "stop"      = [byte]0xB2
+        }
+
+        $smtcOk = $false
+        if ($session) {
+            try {
+                $smtcOk = switch ($action) {
+                    "playpause" { Await-WinRT ($session.TryTogglePlayPauseAsync()) ([bool]) }
+                    "play"      { Await-WinRT ($session.TryPlayAsync()) ([bool]) }
+                    "pause"     { Await-WinRT ($session.TryPauseAsync()) ([bool]) }
+                    "next"      { Await-WinRT ($session.TrySkipNextAsync()) ([bool]) }
+                    "prev"      { Await-WinRT ($session.TrySkipPreviousAsync()) ([bool]) }
+                    "stop"      { Await-WinRT ($session.TryStopAsync()) ([bool]) }
+                    default     { $false }
+                }
+            } catch {
+                $smtcOk = $false
+            }
+        }
+
+        if (-not $smtcOk) {
+            $vk = $vkMap[$action]
+            if ($vk) {
+                $null = Send-MediaKey $vk
+            }
+        }
+
+        Start-Sleep -Milliseconds 350
+        $sessionAfter = Get-MediaSession
+        $label = switch ($action) {
+            "playpause" { "Da chuyen Play/Pause" }
+            "play"      { "Da bam Play" }
+            "pause"     { "Da tam dung" }
+            "next"      { "Da chuyen bai tiep theo" }
+            "prev"      { "Da lui bai truoc" }
+            "stop"      { "Da dung phat" }
+        }
+
+        if ($sessionAfter) {
+            $info = $sessionAfter.GetPlaybackInfo()
+            $st = if ($info) { "$($info.PlaybackStatus)" } else { "" }
+            $props = Await-WinRT ($sessionAfter.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+            $title = if ($props -and $props.Title) { $props.Title.Trim() } else { "" }
+            $artist = if ($props -and $props.Artist) { $props.Artist.Trim() } else { "" }
+            $track = if ($title -and $artist) { "$title - $artist" } elseif ($title) { $title } else { "" }
+            $out = "$label"
+            if ($st) { $out += " ($st)" }
+            if ($track) { $out += "`nBai: $track" }
+            Send-Tele $chatId $out
+        } else {
+            Send-Tele $chatId "$label!"
+        }
+    } catch {
+        Send-Tele $chatId "Loi dieu khien nhac: $($_.Exception.Message)"
+    }
+}
+
 if ($NotifyChatId) {
     Start-Sleep -Seconds 1
 } else {
@@ -684,6 +929,45 @@ while ($true) {
                     { $_ -in @("/tathotspot", "/tatphatsong") } {
                         Handle-Hotspot $chatId "off"
                     }
+                    { $_ -in @("/nhac", "/playpause") } {
+                        switch ($arg) {
+                            { $_ -in @("", "pp", "toggle") } { Handle-Media $chatId "playpause" }
+                            { $_ -in @("play", "phat", "bat") } { Handle-Media $chatId "play" }
+                            { $_ -in @("pause", "tamdung", "dung") } { Handle-Media $chatId "pause" }
+                            { $_ -in @("tiep", "next", "qua") } { Handle-Media $chatId "next" }
+                            { $_ -in @("lui", "prev", "back") } { Handle-Media $chatId "prev" }
+                            { $_ -in @("stop", "tat") } { Handle-Media $chatId "stop" }
+                            { $_ -in @("tt", "status", "check") } { Handle-Media $chatId "status" }
+                            default { Send-Tele $chatId "Cu phap: /nhac [tiep|lui|play|pause|stop|tt] (bo trong de Play/Pause)" }
+                        }
+                    }
+                    "/play" {
+                        Handle-Media $chatId "play"
+                    }
+                    "/pause" {
+                        Handle-Media $chatId "pause"
+                    }
+                    { $_ -in @("/tiep", "/next", "/quabai") } {
+                        Handle-Media $chatId "next"
+                    }
+                    { $_ -in @("/lui", "/prev", "/back", "/luibai") } {
+                        Handle-Media $chatId "prev"
+                    }
+                    { $_ -in @("/dungnhac", "/stop") } {
+                        Handle-Media $chatId "stop"
+                    }
+                    { $_ -in @("/dangphat", "/nowplaying", "/np") } {
+                        Handle-Media $chatId "status"
+                    }
+                    { $_ -in @("/amluong", "/vol", "/volume") } {
+                        Handle-Audio $chatId "volume" $arg
+                    }
+                    { $_ -in @("/tatam", "/mute") } {
+                        Handle-Audio $chatId "mute" ""
+                    }
+                    { $_ -in @("/batam", "/unmute") } {
+                        Handle-Audio $chatId "unmute" ""
+                    }
                     { $_ -in @("/help", "/lenh", "/start") } {
                         $helpMsg = @(
                             "Danh sach lenh dieu khien Laptop:"
@@ -700,6 +984,8 @@ while ($true) {
                             "/wifi [bat|tat|tt] - Bat/tat Wi-Fi (/tatwifi)"
                             "/phatsong [bat|tat|tt] - Bat/tat Diem phat song (/bathotspot, /tathotspot)"
                             "/tietkiempin [bat|tat|tt] - Bat/tat Tiet kiem pin"
+                            "/nhac [tiep|lui|tt] - Play/Pause nhac (/tiep, /lui, /dangphat)"
+                            "/amluong [0-100|+10|-10] - Chinh am luong (/tatam, /batam)"
                             "/capnhat - Cap nhat bot tu GitHub"
                         ) -join "`n"
                         Send-Tele $chatId $helpMsg
