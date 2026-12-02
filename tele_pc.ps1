@@ -417,6 +417,16 @@ public static class WinScreen {
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("kernel32.dll")]
     public static extern bool GetSystemPowerStatus(out WinPowerStatus sps);
+    [DllImport("ntdll.dll")]
+    public static extern int RtlPublishWnfStateData(ulong StateName, IntPtr TypeId, byte[] Buffer, int Length, IntPtr ExplicitScope);
+    public static int SetEnergySaverWnf(bool enable) {
+        try {
+            byte[] buf = BitConverter.GetBytes(enable ? 1 : 2);
+            return RtlPublishWnfStateData(0x41C6013DA3BC3075UL, IntPtr.Zero, buf, 4, IntPtr.Zero);
+        } catch {
+            return -1;
+        }
+    }
 }
 "@ | Out-Null
         return $true
@@ -581,14 +591,32 @@ function Get-BatterySaverThreshold {
     return -1
 }
 
+function Get-WindowsBuildNumber {
+    try {
+        $b = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "CurrentBuildNumber" -ErrorAction Stop).CurrentBuildNumber
+        return [int]$b
+    } catch {}
+    return [Environment]::OSVersion.Version.Build
+}
+
+function Get-EnergySaverRegState {
+    try {
+        $v = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Power" -Name "EnergySaverState" -ErrorAction Stop).EnergySaverState
+        if ($null -ne $v) { return [int]$v }
+    } catch {}
+    return -1
+}
+
 function Get-BatterySaverLabel([switch]$Short) {
-    $thresh = Get-BatterySaverThreshold
+    $esReg = Get-EnergySaverRegState
     $sysFlag = -1
+    $acLine = -1
     if (Init-WinScreen) {
         try {
             $sps = New-Object WinPowerStatus
             if ([WinScreen]::GetSystemPowerStatus([ref]$sps)) {
                 $sysFlag = [int]$sps.SystemStatusFlag
+                $acLine = [int]$sps.ACLineStatus
             }
         } catch {}
     }
@@ -598,12 +626,26 @@ function Get-BatterySaverLabel([switch]$Short) {
         $rtStatus = "$([Windows.System.Power.PowerManager]::EnergySaverStatus)"
     } catch {}
 
-    if ($sysFlag -eq 1 -or $rtStatus -eq "On" -or $thresh -ge 100) {
+    $isWin24H2Plus = ((Get-WindowsBuildNumber) -ge 26002) -or ($esReg -in @(1, 2))
+
+    if ($esReg -eq 1 -or $sysFlag -eq 1 -or $rtStatus -eq "On") {
+        return $(if ($Short) { "BAT" } else { "DANG BAT" })
+    }
+    if ($esReg -eq 2) {
+        return $(if ($Short) { "TAT" } else { "DANG TAT" })
+    }
+
+    $thresh = -1
+    if (-not $isWin24H2Plus -or ($sysFlag -lt 0 -and -not $rtStatus)) {
+        $thresh = Get-BatterySaverThreshold
+    }
+
+    if (-not $isWin24H2Plus -and $acLine -ne 1 -and $thresh -ge 100) {
         return $(if ($Short) { "BAT" } else { "DANG BAT" })
     }
     if ($sysFlag -eq 0 -or $rtStatus -in @("Off", "Disabled") -or $thresh -ge 0) {
         if ($Short) { return "TAT" }
-        if ($thresh -ge 0) { return "DANG TAT (nguong $thresh%)" }
+        if (-not $isWin24H2Plus -and $thresh -ge 0) { return "DANG TAT (nguong $thresh%)" }
         return "DANG TAT"
     }
     return $(if ($Short) { "?" } else { "Khong ro" })
@@ -612,14 +654,65 @@ function Get-BatterySaverLabel([switch]$Short) {
 function Handle-BatterySaver($chatId, $action) {
     if ($action -eq "status") {
         $lbl = Get-BatterySaverLabel
-        Send-Tele $chatId "Tiet kiem pin: $lbl"
+        Send-Tele $chatId "Tiet kiem pin (Energy Saver): $lbl"
         return
     }
 
     $isOnNow = ((Get-BatterySaverLabel -Short) -eq "BAT")
     $turnOn = if ($action -eq "on") { $true } elseif ($action -eq "off") { $false } else { -not $isOnNow }
-    $val = if ($turnOn) { 100 } else { 0 }
+    $desiredVal = if ($turnOn) { 1 } else { 2 }
+    $build = Get-WindowsBuildNumber
+    $esRegBefore = Get-EnergySaverRegState
+    $isWin24H2Plus = ($build -ge 26002) -or ($esRegBefore -in @(1, 2))
 
+    $wnfStatus = -1
+    $wnfWorked = $false
+    $curReg = $esRegBefore
+    if (Init-WinScreen) {
+        $wnfStatus = [WinScreen]::SetEnergySaverWnf($turnOn)
+        if ($wnfStatus -eq 0) {
+            for ($i = 0; $i -lt 10; $i++) {
+                Start-Sleep -Milliseconds 70
+                $curReg = Get-EnergySaverRegState
+                if ($curReg -eq $desiredVal) {
+                    $wnfWorked = $true
+                    break
+                }
+                if (-not $isWin24H2Plus) {
+                    try {
+                        $spsCheck = New-Object WinPowerStatus
+                        if ([WinScreen]::GetSystemPowerStatus([ref]$spsCheck) -and $spsCheck.ACLineStatus -ne 1) {
+                            $onNowCheck = ($spsCheck.SystemStatusFlag -eq 1)
+                            if ($onNowCheck -eq $turnOn) {
+                                $wnfWorked = $true
+                                break
+                            }
+                        }
+                    } catch {}
+                }
+            }
+            if (-not $wnfWorked -and $isWin24H2Plus -and $esRegBefore -notin @(1, 2)) {
+                $wnfWorked = $true
+            }
+        }
+    }
+
+    if ($wnfWorked) {
+        if ($turnOn) {
+            Send-Tele $chatId "Da BAT Tiet kiem pin (Energy Saver)!"
+        } else {
+            Send-Tele $chatId "Da TAT Tiet kiem pin (Energy Saver)!"
+        }
+        return
+    }
+
+    if ($isWin24H2Plus) {
+        $wnfHex = if ($wnfStatus -ne -1) { "0x{0:X8}" -f $wnfStatus } else { "N/A" }
+        Send-Tele $chatId "Khong doi duoc Energy Saver (WNF: $wnfHex, Reg: $curReg). Co the bi Policy khoa hoac can quyen Admin."
+        return
+    }
+
+    $val = if ($turnOn) { 100 } else { 0 }
     $ok = $false
     $pairs = @(
         @("SUB_ENERGYSAVER", "ESBATTTHRESHOLD"),
@@ -638,13 +731,20 @@ function Handle-BatterySaver($chatId, $action) {
     }
 
     if ($ok) {
+        $acNote = ""
+        try {
+            $sps = New-Object WinPowerStatus
+            if ([WinScreen]::GetSystemPowerStatus([ref]$sps) -and $sps.ACLineStatus -eq 1 -and $turnOn) {
+                $acNote = " (Luu y: Dang cam sac nen nguong $val% chi hoat dong khi dung pin)"
+            }
+        } catch {}
         if ($turnOn) {
-            Send-Tele $chatId "Da BAT che do tiet kiem pin! (Nguong: 100%)"
+            Send-Tele $chatId "Da dat nguong tiet kiem pin: 100%$acNote"
         } else {
-            Send-Tele $chatId "Da TAT che do tiet kiem pin! (Nguong: 0%)"
+            Send-Tele $chatId "Da tat nguong tiet kiem pin (0%)!"
         }
     } else {
-        Send-Tele $chatId "Khong doi duoc tiet kiem pin (co the can quyen Admin hoac Windows dang cam sac khong ho tro)."
+        Send-Tele $chatId "Khong doi duoc tiet kiem pin (co the can quyen Admin hoac dang cam sac)."
     }
 }
 
