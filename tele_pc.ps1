@@ -1309,6 +1309,26 @@ function Handle-Callback($cb) {
         $chatId = $cb.message.chat.id
         $msgId = $cb.message.message_id
 
+        if ($data -ne "aud:custom" -and $script:AwaitingVolChat.ContainsKey("$chatId")) {
+            $script:AwaitingVolChat.Remove("$chatId")
+        }
+
+        if ($data -match '^aud:v:(\d+)$') {
+            $target = "$($Matches[1])"
+            $toast = Run-SilentAction { Handle-Audio $chatId "volume" $target }
+            Answer-Callback $cbId $toast
+            Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            return
+        }
+        if ($data -match '^aud:d:([+-]?\d+)$') {
+            $delta = [int]$Matches[1]
+            $deltaArg = if ($delta -ge 0) { "+$delta" } else { "$delta" }
+            $toast = Run-SilentAction { Handle-Audio $chatId "volume" $deltaArg }
+            Answer-Callback $cbId $toast
+            Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
+            return
+        }
+
         switch ($data) {
             "ui:main" {
                 Answer-Callback $cbId ""
@@ -1423,19 +1443,6 @@ function Handle-Callback($cb) {
                 }
                 Send-TeleMarkup $chatId "Nhap muc am luong ban muon (0-100), hoac tang/giam (vd: +5, -5).`nGui /huy de bo qua." $promptMarkup
             }
-            { $_ -match '^aud:v:(\d+)$' } {
-                $target = "$($Matches[1])"
-                $toast = Run-SilentAction { Handle-Audio $chatId "volume" $target }
-                Answer-Callback $cbId $toast
-                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
-            }
-            { $_ -match '^aud:d:([+-]?\d+)$' } {
-                $delta = [int]$Matches[1]
-                $deltaArg = if ($delta -ge 0) { "+$delta" } else { "$delta" }
-                $toast = Run-SilentAction { Handle-Audio $chatId "volume" $deltaArg }
-                Answer-Callback $cbId $toast
-                Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
-            }
             "aud:v-10" {
                 $toast = Run-SilentAction { Handle-Audio $chatId "volume" "-10" }
                 Answer-Callback $cbId $toast
@@ -1462,7 +1469,11 @@ function Handle-Callback($cb) {
                 Edit-TeleMarkup $chatId $msgId (Get-MediaPanelText) (Get-MediaKeyboard)
             }
         }
-    } catch {}
+    } catch {
+        if ($cbId) {
+            try { Answer-Callback $cbId "Loi: $($_.Exception.Message)" } catch {}
+        }
+    }
 }
 
 if ($NotifyChatId) {
