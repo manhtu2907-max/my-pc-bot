@@ -144,8 +144,21 @@ function Update-FromGitHub($notifyChatId) {
             return $false
         }
 
-        Copy-Item $ScriptPath "$ScriptPath.bak" -Force -ErrorAction SilentlyContinue
-        [System.IO.File]::WriteAllText($ScriptPath, $newCode, [System.Text.UTF8Encoding]::new($false))
+        try {
+            $bakDir = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:TEMP }
+            if ($bakDir -and (Test-Path $ScriptPath)) {
+                Copy-Item $ScriptPath (Join-Path $bakDir "tele_pc.ps1.bak") -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+
+        try {
+            [System.IO.File]::WriteAllText($ScriptPath, $newCode, [System.Text.UTF8Encoding]::new($false))
+        } catch [System.UnauthorizedAccessException] {
+            if ($notifyChatId) {
+                Send-Tele $notifyChatId "Cap nhat that bai: Khong du quyen ghi file $ScriptPath (Access denied). Hay mo PowerShell (Run as Administrator) 1 lan va chay: icacls `"$ScriptPath`" /grant `"$($env:USERNAME):(F)`""
+            }
+            return $false
+        }
 
         $psArgs = "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`""
         if ($notifyChatId) {
